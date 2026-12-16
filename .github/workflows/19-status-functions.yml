@@ -1,73 +1,74 @@
-# 18 - `if`: running a job or a step only when it matters
-# `if:` can sit on a JOB or on a STEP. If the expression is false, that job
-# or step is SKIPPED (grey), and skipping is not failing.
+# 19 - Status check functions: success() failure() always() cancelled()
+# These four functions let a job or step react to what happened BEFORE it.
 #
-# THE #1 GOTCHA — `if:` is already an expression context.
-#   if: github.ref == 'refs/heads/main'        <- correct, no ${{ }} needed
-#   if: ${{ github.ref == 'refs/heads/main' }} <- also works
-#   if: ${{ false }}                           <- false, as expected
-#   if: 'false'                                <- TRUE! It is a non-empty
-#                                                 STRING, and every non-empty
-#                                                 string is truthy.
-# Rule of thumb: write conditions WITHOUT ${{ }} and never quote booleans.
+#   success()    -> true if everything so far succeeded   (THE DEFAULT)
+#   failure()    -> true if anything so far failed
+#   cancelled()  -> true if the run was cancelled by a human or by concurrency
+#   always()     -> true no matter what, including cancellation
 #
-# WHAT TO OBSERVE: run it once from the "Run workflow" button, then push a
-# commit to main, and compare which jobs are grey in each run.
+# THE RULE THAT EXPLAINS EVERYTHING:
+#   Every job and step has an INVISIBLE `if: success()` on it. That is why a
+#   job whose `needs` failed turns grey. The moment you write a status check
+#   function yourself, that invisible default is REMOVED and your expression
+#   is the only thing that decides.
+#
+#   needs: build              -> skipped when build fails   (implicit success())
+#   needs: build              -> RUNS when build fails      (you took over)
+#   if: always()
+#
+# WHERE YOU ACTUALLY USE THIS: notifications, uploading logs from a failed
+# run, and cleanup jobs that must tear down infrastructure even when the
+# deploy blew up.
+#
+# WHAT TO OBSERVE: `build` fails on purpose. Look at which of the four
+# reporter jobs are green and which are grey.
 
-name: 18 - If Conditionals
+name: 19 - Status Functions
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+on: workflow_dispatch
 
 jobs:
-  # ── Job-level if ─────────────────────────────────────────────────────────
-  always-runs:
+  job1:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No condition — I run for every trigger."
+      - run: echo "Building..."
 
-  only-on-main-push:
-    # Two conditions joined with && . Also available: || and !
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  job2:
+    needs: job1
+    # No `if:` at all, so the implicit success() applies -> SKIPPED.
     runs-on: ubuntu-latest
     steps:
-      - run: echo "A real deploy job would be gated exactly like this."
+      - run: echo "✅ Everything passed. (You only see this when build is green.)"
 
-  only-on-pull-requests:
-    if: github.event_name == 'pull_request'
+  job3:
+    needs: job1
+    if: failure()          # only when something upstream failed
     runs-on: ubuntu-latest
     steps:
-      - run: echo "PR-only checks (e.g. commenting on the diff) go here."
+      - run: echo "❌ The build failed — this is where you'd send a Slack alert."
 
-  # ── Step-level if ────────────────────────────────────────────────────────
-  step-conditions:
+  job4:
+    needs: job1
+    if: cancelled()        # only when a human hit Cancel, or concurrency killed it
     runs-on: ubuntu-latest
-    env:
-      DEPLOY_TARGET: staging
     steps:
-      - name: Compare against an env variable
-        if: env.DEPLOY_TARGET == 'staging'
-        run: echo "Deploying to staging."
+      - run: echo "🚫 Run was cancelled."
 
-      - name: This one is skipped
-        if: env.DEPLOY_TARGET == 'production'
-        run: echo "You will never see this line."
+  job5:
+    needs: job1
+    if: always()           # green, red, or cancelled — this ALWAYS executes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cleanup / reporting
+        run: |
+          echo "🧹 Cleanup always runs."
+          echo "Upstream build result was: ${{ needs.build.result }}"
 
-      # Useful string helpers: contains(), startsWith(), endsWith()
-      - name: String helper functions
-        if: startsWith(github.ref, 'refs/heads/') && !contains(github.ref_name, 'wip')
-        run: echo "Running on a branch that is not marked wip."
-
-      # `steps.<id>.outcome` lets a later step react to an earlier one.
-      # Requires the earlier step to have an `id`.
-      - name: A step that might fail
-        id: risky
-        continue-on-error: true        # do not kill the job (see file 33)
-        run: exit 1
-
-      - name: React to the failure
-        if: steps.risky.outcome == 'failure'
-        run: echo "The risky step failed, but we caught it and carried on."
+  # Combining a status function with your own condition is the realistic case:
+  # "alert, but only for the main branch".
+  job6:
+    needs: job1
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Paging the on-call engineer, because main is broken."
